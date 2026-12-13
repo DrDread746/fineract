@@ -427,6 +427,87 @@ class AdvancedPaymentScheduleTransactionProcessorTest {
     }
 
     @Test
+    public void testSecondChargebackIgnoresFirstChargebackWhenOriginalRepaymentWasReplaced() {
+        // given
+        Loan loan = mock(Loan.class);
+        lenient().when(loan.isInterestRecalculationEnabled()).thenReturn(false);
+
+        LoanCreditAllocationRule creditAllocationRule = createRuleBasedCreditAllocationRule(FEE, PRINCIPAL, INTEREST, PENALTY);
+        lenient().when(loan.getCreditAllocationRules()).thenReturn(List.of(creditAllocationRule));
+
+        // C1: earlier active chargeback on 2 Feb
+        LoanTransaction firstChargeback = createChargebackTransaction(loan, 20.0);
+        lenient().when(firstChargeback.getId()).thenReturn(11L);
+        lenient().when(firstChargeback.getTransactionDate()).thenReturn(LocalDate.of(2023, 2, 2));
+        lenient().when(firstChargeback.isNotReversed()).thenReturn(true);
+        lenient().when(firstChargeback.isReversed()).thenReturn(false);
+        lenient().when(firstChargeback.getLoanTransactionRelations()).thenReturn(Set.of());
+
+        // C2: new chargeback being processed on 3 Feb (id null, own mock so id != 1L)
+        LoanTransaction secondChargeback = mock(LoanTransaction.class);
+        lenient().when(secondChargeback.isChargeback()).thenReturn(true);
+        lenient().when(secondChargeback.isNotReversed()).thenReturn(true);
+        lenient().when(secondChargeback.isReversed()).thenReturn(false);
+        lenient().when(secondChargeback.getTypeOf()).thenReturn(LoanTransactionType.CHARGEBACK);
+        lenient().when(secondChargeback.getLoan()).thenReturn(loan);
+        lenient().when(secondChargeback.getId()).thenReturn(null);
+        lenient().when(secondChargeback.getAmount()).thenReturn(BigDecimal.valueOf(20.0));
+        // Money.of() reads the statically mocked MoneyHelper, so evaluate it outside lenient().when(...)
+        Money secondChargebackAmount = Money.of(MONETARY_CURRENCY, BigDecimal.valueOf(20.0));
+        lenient().when(secondChargeback.getAmount(MONETARY_CURRENCY)).thenReturn(secondChargebackAmount);
+        lenient().when(secondChargeback.getTransactionDate()).thenReturn(LocalDate.of(2023, 2, 3));
+        lenient().when(secondChargeback.getLoanTransactionRelations()).thenReturn(Set.of());
+
+        // R: old reversed repayment on 1 Feb (id 10) holding stale CHARGEBACK relation to C1
+        LoanTransaction oldRepayment = createRepayment(loan, firstChargeback, 250, 0, 20, 0);
+        lenient().when(oldRepayment.getId()).thenReturn(10L);
+        lenient().when(oldRepayment.isReversed()).thenReturn(true);
+        lenient().when(oldRepayment.isNotReversed()).thenReturn(false);
+        lenient().when(oldRepayment.getTransactionDate()).thenReturn(LocalDate.of(2023, 2, 1));
+
+        // R': active replacement repayment on 1 Feb (id 12) holding CHARGEBACK relations to both C1 and C2
+        LoanTransaction replacementRepayment = createRepayment(loan, firstChargeback, 220, 0, 20, 30);
+        lenient().when(replacementRepayment.getId()).thenReturn(12L);
+        lenient().when(replacementRepayment.isReversed()).thenReturn(false);
+        lenient().when(replacementRepayment.isNotReversed()).thenReturn(true);
+        lenient().when(replacementRepayment.getTransactionDate()).thenReturn(LocalDate.of(2023, 2, 1));
+
+        LoanTransactionRelation relationToC1 = mock(LoanTransactionRelation.class);
+        lenient().when(relationToC1.getRelationType()).thenReturn(LoanTransactionRelationTypeEnum.CHARGEBACK);
+        lenient().when(relationToC1.getToTransaction()).thenReturn(firstChargeback);
+        LoanTransactionRelation relationToC2 = mock(LoanTransactionRelation.class);
+        lenient().when(relationToC2.getRelationType()).thenReturn(LoanTransactionRelationTypeEnum.CHARGEBACK);
+        lenient().when(relationToC2.getToTransaction()).thenReturn(secondChargeback);
+        lenient().when(replacementRepayment.getLoanTransactionRelations())
+                .thenReturn(new LinkedHashSet<>(Set.of(relationToC1, relationToC2)));
+
+        // Database order (@OrderBy("dateOf, createdDate, id")): reversed R precedes replacement R'
+        lenient().when(loan.getLoanTransactions()).thenReturn(List.of(oldRepayment, replacementRepayment, firstChargeback));
+
+        MoneyHolder overpaymentHolder = new MoneyHolder(Money.zero(MONETARY_CURRENCY));
+        List<LoanRepaymentScheduleInstallment> installments = new ArrayList<>();
+        LoanRepaymentScheduleInstallment installment = createMockInstallment(LocalDate.of(2023, 2, 28), false);
+        installments.add(installment);
+
+        // when
+        TransactionCtx ctx = new TransactionCtx(MONETARY_CURRENCY, installments, null, overpaymentHolder, null, new ArrayList<>());
+        underTest.processCreditTransaction(secondChargeback, ctx);
+
+        // then: C1 already took R' whole fee portion of 20, so under the rule order FEE, PRINCIPAL, INTEREST, PENALTY,
+        // C2 falls through to principal.
+        ArgumentCaptor<Money> principal = ArgumentCaptor.forClass(Money.class);
+        ArgumentCaptor<Money> interest = ArgumentCaptor.forClass(Money.class);
+        ArgumentCaptor<Money> fee = ArgumentCaptor.forClass(Money.class);
+        ArgumentCaptor<Money> penalty = ArgumentCaptor.forClass(Money.class);
+        Mockito.verify(secondChargeback, times(1)).updateComponents(principal.capture(), interest.capture(), fee.capture(),
+                penalty.capture());
+        assertEquals(0, principal.getValue().getAmount().compareTo(BigDecimal.valueOf(20.0)));
+        assertEquals(0, interest.getValue().getAmount().compareTo(BigDecimal.ZERO));
+        assertEquals(0, fee.getValue().getAmount().compareTo(BigDecimal.ZERO));
+        assertEquals(0, penalty.getValue().getAmount().compareTo(BigDecimal.ZERO));
+    }
+
+    @Test
     public void testProcessCreditTransactionWithPrincipalOnlyAllocationRule() {
         // given
         Loan loan = mock(Loan.class);
