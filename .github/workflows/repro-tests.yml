@@ -1,0 +1,29 @@
+name: Repro Integration Tests
+
+on:
+  push:
+    branches:
+      - test-this
+  workflow_dispatch:
+
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+
+      - name: Run reproduction tests
+        run: |
+          ./gradlew :integration-tests:test -x resolve \
+            --tests "org.apache.fineract.integrationtests.client.feign.tests.FeignLoanForeclosureProgressiveTest.testContractTerminationWithAnInstallmentPenaltyLeavesWhatTheTemplateShows" \
+            --tests "org.apache.fineract.integrationtests.client.feign.tests.FeignLoanForeclosureProgressiveTest.testForeclosureWithAnInstallmentPenaltyClosesTheLoan" \
+            --tests "org.apache.fineract.integrationtests.LoanChargebackWithCreditAllocationsIntegrationTests.doubleChargebackWhenRepaymentReplayedButFirstChargebackUnchanged" \
+            --info
