@@ -27,7 +27,12 @@ jobs:
           cache: gradle
 
       - name: Build Fineract Docker image
-        run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber -x buildJavaSdk
+        run: |
+          ./gradlew --no-daemon --console=plain \
+            :fineract-avro-schemas:jar \
+            :fineract-provider:jibDockerBuild \
+            -Djib.to.image=$IMAGE_NAME \
+            -x test -x cucumber -x buildJavaSdk
 
       - name: Start PostgreSQL and Fineract
         run: |
