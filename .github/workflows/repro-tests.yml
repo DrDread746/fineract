@@ -6,6 +6,10 @@ on:
       - test-this
   workflow_dispatch:
 
+env:
+  IMAGE_NAME: fineract
+  COMPOSE_FILE: docker-compose-postgresql-test.yml
+
 jobs:
   repro:
     runs-on: ubuntu-latest
@@ -22,6 +26,18 @@ jobs:
           java-version: '25'
           cache: gradle
 
+      - name: Build Fineract Docker image
+        run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber -x buildJavaSdk
+
+      - name: Start PostgreSQL and Fineract
+        run: |
+          docker compose -f "$COMPOSE_FILE" up -d db localstack mock-oauth2-server
+          docker compose -f "$COMPOSE_FILE" up -d fineract
+
+      - name: Wait for Fineract to be ready
+        run: |
+          curl -f -k --retry 60 --retry-all-errors --connect-timeout 30 --retry-delay 30 https://localhost:8443/fineract-provider/actuator/health
+
       - name: Run reproduction tests
         run: |
           ./gradlew :integration-tests:test \
@@ -30,3 +46,6 @@ jobs:
             --tests "org.apache.fineract.integrationtests.LoanChargebackWithCreditAllocationsIntegrationTests.doubleChargebackWhenRepaymentReplayedButFirstChargebackUnchanged" \
             --info
 
+      - name: Dump Fineract logs on failure
+        if: failure()
+        run: docker compose -f "$COMPOSE_FILE" logs --no-color fineract
