@@ -24,8 +24,9 @@ jobs:
 
       - name: Run reproduction tests
         run: |
-          ./gradlew :integration-tests:test -x resolve \
+          ./gradlew :integration-tests:test \
             --tests "org.apache.fineract.integrationtests.client.feign.tests.FeignLoanForeclosureProgressiveTest.testContractTerminationWithAnInstallmentPenaltyLeavesWhatTheTemplateShows" \
             --tests "org.apache.fineract.integrationtests.client.feign.tests.FeignLoanForeclosureProgressiveTest.testForeclosureWithAnInstallmentPenaltyClosesTheLoan" \
             --tests "org.apache.fineract.integrationtests.LoanChargebackWithCreditAllocationsIntegrationTests.doubleChargebackWhenRepaymentReplayedButFirstChargebackUnchanged" \
             --info
+
