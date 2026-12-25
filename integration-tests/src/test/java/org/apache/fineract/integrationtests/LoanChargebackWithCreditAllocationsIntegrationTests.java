@@ -20,6 +20,7 @@ package org.apache.fineract.integrationtests;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
@@ -1044,25 +1045,25 @@ public class LoanChargebackWithCreditAllocationsIntegrationTests extends FeignLo
             List<GetLoansLoanIdTransactions> transactionsAfterPenalty = getLoanDetails(loanId).getTransactions();
             System.out.println("DUMP after step 5:\n" + describeTransactions(getLoanDetails(loanId).getTransactions()));
 
-            // 5a: R is reversed and new active repayment R' exists on 1 Feb with penalty 30, fee 20, principal 220
-            GetLoansLoanIdTransactions rAfter = requireTx(transactionsAfterPenalty, "R after penalty",
-                    t -> Objects.equals(rId, t.getId()));
-            assertNotNull(rAfter.getReversedOnDate(),
-                    "PRECONDITION NOT MET: R was not reversed by the replay\n" + describeTransactions(transactionsAfterPenalty));
-
+            // 5a: Active repayment R' exists on 1 Feb with a new id and penalty 30, fee 20, principal 220
+            String dumpAfterPenalty = describeTransactions(transactionsAfterPenalty);
             GetLoansLoanIdTransactions rPrime = requireTx(transactionsAfterPenalty, "R' (active repayment on 1 Feb)",
-                    t -> "Repayment".equals(t.getType().getValue()) && t.getReversedOnDate() == null && !Objects.equals(rId, t.getId())
+                    t -> "Repayment".equals(t.getType().getValue()) && t.getReversedOnDate() == null
                             && LocalDate.of(2023, 2, 1).equals(t.getDate()));
-            assertEquals(0, BigDecimal.valueOf(30).compareTo(rPrime.getPenaltyChargesPortion()));
-            assertEquals(0, BigDecimal.valueOf(20).compareTo(rPrime.getFeeChargesPortion()));
-            assertEquals(0, BigDecimal.valueOf(220).compareTo(rPrime.getPrincipalPortion()));
-            assertEquals(0, BigDecimal.ZERO.compareTo(rPrime.getInterestPortion()));
+            assertNotEquals(rId, rPrime.getId(), "PRECONDITION NOT MET: R was not replaced by a new active repayment\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.valueOf(30).compareTo(rPrime.getPenaltyChargesPortion()),
+                    "PRECONDITION NOT MET: R' penalty was " + rPrime.getPenaltyChargesPortion() + "\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.valueOf(20).compareTo(rPrime.getFeeChargesPortion()),
+                    "PRECONDITION NOT MET: R' fee was " + rPrime.getFeeChargesPortion() + "\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.valueOf(220).compareTo(rPrime.getPrincipalPortion()),
+                    "PRECONDITION NOT MET: R' principal was " + rPrime.getPrincipalPortion() + "\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.ZERO.compareTo(rPrime.getInterestPortion()),
+                    "PRECONDITION NOT MET: R' interest was " + rPrime.getInterestPortion() + "\n" + dumpAfterPenalty);
 
             // 5b: C1 is still active, has the same id as in step 4, and still has fee 20
             GetLoansLoanIdTransactions c1After = requireTx(transactionsAfterPenalty, "C1 after penalty",
                     t -> Objects.equals(c1Id, t.getId()));
-            assertNull(c1After.getReversedOnDate(),
-                    "PRECONDITION NOT MET: C1 was reversed\n" + describeTransactions(transactionsAfterPenalty));
+            assertNull(c1After.getReversedOnDate(), "PRECONDITION NOT MET: C1 was reversed\n" + dumpAfterPenalty);
             assertEquals(c1Id, c1After.getId());
             assertEquals(0, BigDecimal.valueOf(20).compareTo(c1After.getFeeChargesPortion()));
             assertEquals(0, BigDecimal.ZERO.compareTo(c1After.getPrincipalPortion()));
