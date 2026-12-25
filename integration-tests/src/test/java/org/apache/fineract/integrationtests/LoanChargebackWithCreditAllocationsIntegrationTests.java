@@ -18,13 +18,20 @@
  */
 package org.apache.fineract.integrationtests;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.client.models.AdvancedPaymentData;
@@ -968,6 +975,120 @@ public class LoanChargebackWithCreditAllocationsIntegrationTests extends FeignLo
                     transaction(100.0, "Chargeback", "20 January 2023", 968.0, 50.0, 0.0, 50.0, 0.0, 0.0, 0.0), //
                     transaction(100.0, "Chargeback", "21 January 2023", 1068.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0) //
             );
+        });
+    }
+
+    private static String describeTransactions(List<GetLoansLoanIdTransactions> txs) {
+        return txs.stream()
+                .map(t -> String.format(
+                        "id=%s type=%s date=%s amount=%s principal=%s interest=%s fee=%s penalty=%s reversedOnDate=%s manuallyReversed=%s",
+                        t.getId(), t.getType() == null ? null : t.getType().getValue(), t.getDate(), t.getAmount(),
+                        t.getPrincipalPortion(), t.getInterestPortion(), t.getFeeChargesPortion(), t.getPenaltyChargesPortion(),
+                        t.getReversedOnDate(), t.getManuallyReversed()))
+                .collect(Collectors.joining("\n"));
+    }
+
+    private static GetLoansLoanIdTransactions requireTx(List<GetLoansLoanIdTransactions> txs, String what,
+            Predicate<GetLoansLoanIdTransactions> predicate) {
+        return txs.stream().filter(predicate).findFirst()
+                .orElseThrow(() -> new AssertionError("PRECONDITION NOT MET: " + what + "\nTransactions:\n" + describeTransactions(txs)));
+    }
+
+    @Test
+    public void doubleChargebackWhenRepaymentReplayedButFirstChargebackUnchanged() {
+        runAt("01 January 2023", () -> {
+            Long loanProductId = createLoanProduct(//
+                    createDefaultPaymentAllocation(), //
+                    chargebackAllocation("FEE", "PRINCIPAL", "INTEREST", "PENALTY")//
+            );
+
+            // Step 1: 1 Jan - submit, approve and disburse 1000
+            Long loanId = applyAndApproveLoan(clientId, loanProductId, "01 January 2023", 1000.0, 4, request -> request//
+                    .repaymentEvery(1)//
+                    .loanTermFrequency(4)//
+                    .repaymentFrequencyType(LoanTestData.RepaymentFrequencyType.MONTHS)//
+                    .loanTermFrequencyType(LoanTestData.RepaymentFrequencyType.MONTHS)//
+                    .transactionProcessingStrategyCode("advanced-payment-allocation-strategy"));
+            disburseLoan(loanId, BigDecimal.valueOf(1000.0), "01 January 2023");
+
+            // Step 2: 1 Jan - add fee charge of 20 due 1 Feb
+            addCharge(loanId, false, 20, "01 February 2023");
+
+            // Step 3: 1 Feb - repayment of 270 (R): pays fee 20 and principal 250
+            updateBusinessDate("01 February 2023");
+            Long rId = addRepaymentForLoan(loanId, 270.0, "01 February 2023");
+
+            List<GetLoansLoanIdTransactions> txsAfterStep3 = getLoanDetails(loanId).getTransactions();
+            GetLoansLoanIdTransactions rBefore = requireTx(txsAfterStep3, "R before chargeback", t -> Objects.equals(rId, t.getId()));
+            assertEquals(0, BigDecimal.valueOf(20).compareTo(rBefore.getFeeChargesPortion()));
+            assertEquals(0, BigDecimal.valueOf(250).compareTo(rBefore.getPrincipalPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(rBefore.getInterestPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(rBefore.getPenaltyChargesPortion()));
+            System.out.println("DUMP after step 3:\n" + describeTransactions(getLoanDetails(loanId).getTransactions()));
+
+            // Step 4: 2 Feb - chargeback of 20 on R (C1): allocated fee 20, principal 0, interest 0, penalty 0
+            updateBusinessDate("02 February 2023");
+            Long c1Id = addChargebackForLoan(loanId, rId, 20.0);
+
+            List<GetLoansLoanIdTransactions> txsAfterStep4 = getLoanDetails(loanId).getTransactions();
+            GetLoansLoanIdTransactions c1Before = requireTx(txsAfterStep4, "C1 after chargeback", t -> Objects.equals(c1Id, t.getId()));
+            assertEquals(0, BigDecimal.valueOf(20).compareTo(c1Before.getFeeChargesPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(c1Before.getPrincipalPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(c1Before.getInterestPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(c1Before.getPenaltyChargesPortion()));
+            System.out.println("DUMP after step 4:\n" + describeTransactions(getLoanDetails(loanId).getTransactions()));
+
+            // Step 5: 3 Feb - add penalty charge of 30 due 20 Jan; R is reverse-replayed into R' while C1 stays unchanged
+            updateBusinessDate("03 February 2023");
+            addCharge(loanId, true, 30, "20 January 2023");
+
+            List<GetLoansLoanIdTransactions> transactionsAfterPenalty = getLoanDetails(loanId).getTransactions();
+            System.out.println("DUMP after step 5:\n" + describeTransactions(getLoanDetails(loanId).getTransactions()));
+
+            // 5a: Active repayment R' exists on 1 Feb with a new id and penalty 30, fee 20, principal 220
+            String dumpAfterPenalty = describeTransactions(transactionsAfterPenalty);
+            GetLoansLoanIdTransactions rPrime = requireTx(transactionsAfterPenalty, "R' (active repayment on 1 Feb)",
+                    t -> "Repayment".equals(t.getType().getValue()) && t.getReversedOnDate() == null
+                            && LocalDate.of(2023, 2, 1).equals(t.getDate()));
+            assertNotEquals(rId, rPrime.getId(), "PRECONDITION NOT MET: R was not replaced by a new active repayment\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.valueOf(30).compareTo(rPrime.getPenaltyChargesPortion()),
+                    "PRECONDITION NOT MET: R' penalty was " + rPrime.getPenaltyChargesPortion() + "\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.valueOf(20).compareTo(rPrime.getFeeChargesPortion()),
+                    "PRECONDITION NOT MET: R' fee was " + rPrime.getFeeChargesPortion() + "\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.valueOf(220).compareTo(rPrime.getPrincipalPortion()),
+                    "PRECONDITION NOT MET: R' principal was " + rPrime.getPrincipalPortion() + "\n" + dumpAfterPenalty);
+            assertEquals(0, BigDecimal.ZERO.compareTo(rPrime.getInterestPortion()),
+                    "PRECONDITION NOT MET: R' interest was " + rPrime.getInterestPortion() + "\n" + dumpAfterPenalty);
+
+            // 5b: C1 is still active, has the same id as in step 4, and still has fee 20
+            GetLoansLoanIdTransactions c1After = requireTx(transactionsAfterPenalty, "C1 after penalty",
+                    t -> Objects.equals(c1Id, t.getId()));
+            assertNull(c1After.getReversedOnDate(), "PRECONDITION NOT MET: C1 was reversed\n" + dumpAfterPenalty);
+            assertEquals(c1Id, c1After.getId());
+            assertEquals(0, BigDecimal.valueOf(20).compareTo(c1After.getFeeChargesPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(c1After.getPrincipalPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(c1After.getInterestPortion()));
+            assertEquals(0, BigDecimal.ZERO.compareTo(c1After.getPenaltyChargesPortion()));
+
+            // Step 6: 3 Feb - chargeback of 20 on R' (C2)
+            Long c2Id = addChargebackForLoan(loanId, rPrime.getId(), 20.0);
+
+            List<GetLoansLoanIdTransactions> txsAfterStep6 = getLoanDetails(loanId).getTransactions();
+            System.out.println("DUMP after step 6:\n" + describeTransactions(getLoanDetails(loanId).getTransactions()));
+            GetLoansLoanIdTransactions c2 = requireTx(txsAfterStep6, "C2", t -> Objects.equals(c2Id, t.getId()));
+
+            // C1 already took all of R' fee portion (20), so with order FEE, PRINCIPAL, INTEREST, PENALTY the 20 of C2
+            // falls through to principal.
+            String all = describeTransactions(getLoanDetails(loanId).getTransactions());
+            assertAll("FINAL ASSERTION on C2 (expected fee 0, principal 20)",
+                    () -> assertEquals(0, BigDecimal.ZERO.compareTo(c2.getFeeChargesPortion()),
+                            "fee was " + c2.getFeeChargesPortion() + "\n" + all),
+                    () -> assertEquals(0, BigDecimal.valueOf(20).compareTo(c2.getPrincipalPortion()),
+                            "principal was " + c2.getPrincipalPortion()),
+                    () -> assertEquals(0, BigDecimal.ZERO.compareTo(c2.getInterestPortion()),
+                            "interest was " + c2.getInterestPortion()),
+                    () -> assertEquals(0, BigDecimal.ZERO.compareTo(c2.getPenaltyChargesPortion()),
+                            "penalty was " + c2.getPenaltyChargesPortion()));
         });
     }
 
