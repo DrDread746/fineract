@@ -258,8 +258,7 @@ public class FeignLoanRescheduleAfterReAgeTest extends FeignLoanTestBase {
     }
 
     private void extendByTwoTerms(final Long loanId, final String submittedOn, final String rescheduleFrom) {
-        loanHelper.createAndApproveRescheduleRequest(
-                LoanRequestBuilders.rescheduleWithExtraTerms(loanId, submittedOn, rescheduleFrom, 2),
+        loanHelper.createAndApproveRescheduleRequest(LoanRequestBuilders.rescheduleWithExtraTerms(loanId, submittedOn, rescheduleFrom, 2),
                 LoanRequestBuilders.approveReschedule(submittedOn));
     }
 
