@@ -210,6 +210,50 @@ public class FeignLoanRescheduleAfterReAgeTest extends FeignLoanTestBase {
         });
     }
 
+    @Test
+    void testExtraTermsAfterRealisticReAgeKeepsASingleCoherentSchedule() {
+        runAt("2026-04-01", () -> {
+            Long clientId = createClient("01 April 2026");
+            Long productId = createLoanProduct(createProgressiveNoInterestMonthly(3));
+            // 900 over 3 monthly installments of 300: due 01 May, 01 Jun, 01 Jul 2026
+            Long loanId = createApproveAndDisburseProgressiveLoan(clientId, productId, "01 April 2026", 900.0, 3);
+
+            updateBusinessDate("2026-05-02");
+            addRepaymentForLoan(loanId, 300.0, "01 May 2026");
+
+            // 600 left, re-aged into 3 monthly installments due 01 Jul, 01 Aug, 01 Sep 2026
+            reAge(loanId, reAge("01 Jul 2026", LoanTestData.RepaymentFrequencyType.MONTHS_STRING, 1, 3));
+
+            GetLoansLoanIdResponse before = getLoanDetails(loanId);
+            final String beforeDump = describeSchedule(before);
+            assertEquals(600.0, Utils.getDoubleValue(before.getSummary().getTotalOutstanding()),
+                    "PRECONDITION NOT MET: outstanding after re-age\n" + beforeDump);
+
+            // expected: 2 more monthly installments after the last re-aged one: 01 Oct and 01 Nov 2026
+            extendByTwoTerms(loanId, "02 May 2026", "01 Aug 2026");
+
+            GetLoansLoanIdResponse after = getLoanDetails(loanId);
+            final String afterDump = describeSchedule(after);
+            final List<LocalDate> dues = dueDatesWithPrincipal(after);
+            final double principalDueSum = after.getRepaymentSchedule().getPeriods().stream()//
+                    .filter(p -> p.getPeriod() != null)//
+                    .mapToDouble(p -> Utils.getDoubleValue(p.getPrincipalDue())).sum();
+
+            assertAll("extra terms after a realistic re-age",
+                    () -> assertEquals(600.0, Utils.getDoubleValue(after.getSummary().getTotalOutstanding()),
+                            "outstanding must not change\n" + beforeDump + afterDump),
+                    () -> assertEquals(900.0, principalDueSum,
+                            "sum of principal due over the schedule must equal the loan amount\n" + beforeDump + afterDump),
+                    () -> assertEquals(dues.stream().distinct().count(), dues.size(), "no duplicate due dates\n" + beforeDump + afterDump),
+                    () -> assertFalse(dues.contains(LocalDate.of(2026, 6, 1)),
+                            "the original 01 Jun installment was replaced by the re-age and must not come back\n" + beforeDump + afterDump),
+                    () -> assertTrue(dues.contains(LocalDate.of(2026, 10, 1)),
+                            "first extra installment must be 01 Oct 2026\n" + beforeDump + afterDump),
+                    () -> assertTrue(dues.contains(LocalDate.of(2026, 11, 1)),
+                            "second extra installment must be 01 Nov 2026\n" + beforeDump + afterDump));
+        });
+    }
+
     private PostLoanProductsRequest createProgressiveNoInterestWithDownpayment() {
         return customizeProduct(fourInstallmentsProgressiveWithAdvancedAllocation(), p -> p//
                 .numberOfRepayments(2)//
